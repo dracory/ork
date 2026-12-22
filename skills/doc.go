@@ -4,6 +4,7 @@
 // Each subpackage contains skills for a specific domain:
 //
 //   - apt: Package management (update, upgrade, status)
+//   - docker: Docker Engine and container management
 //   - fail2ban: Fail2ban service management (status, start, stop)
 //   - fs: Filesystem operations (mkdir, chown, chmod, ln, cp, mv, rm, test)
 //   - mariadb: MariaDB database management (status, start, stop)

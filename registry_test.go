@@ -34,6 +34,19 @@ func TestNewDefaultRegistry_AllBuiltInSkillsRegistered(t *testing.T) {
 		"user-create",
 		"user-delete",
 		"user-status",
+		"docker-install",
+		"docker-pull",
+		"docker-tag",
+		"docker-import",
+		"docker-load",
+		"docker-run",
+		"docker-stop",
+		"docker-restart",
+		"docker-rm",
+		"docker-rmi",
+		"docker-exec",
+		"docker-ps",
+		"docker-images",
 	}
 
 	for _, id := range expectedSkills {
@@ -68,6 +81,19 @@ func TestNewDefaultRegistry_ContainsExpectedSkillIDs(t *testing.T) {
 		"user-create",
 		"user-delete",
 		"user-status",
+		"docker-install",
+		"docker-pull",
+		"docker-tag",
+		"docker-import",
+		"docker-load",
+		"docker-run",
+		"docker-stop",
+		"docker-restart",
+		"docker-rm",
+		"docker-rmi",
+		"docker-exec",
+		"docker-ps",
+		"docker-images",
 	}
 
 	// Create a map of actual IDs for quick lookup

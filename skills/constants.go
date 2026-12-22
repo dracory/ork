@@ -312,4 +312,44 @@ const (
 
 	// IDNcduUninstall removes ncdu via apt
 	IDNcduUninstall = "ncdu-uninstall"
+
+	// Docker skills (Docker Engine management)
+	// IDDockerInstall installs Docker Engine via apt (Ubuntu/Debian)
+	IDDockerInstall = "docker-install"
+
+	// IDDockerPull pulls an image from a registry
+	IDDockerPull = "docker-pull"
+
+	// IDDockerTag tags a local image
+	IDDockerTag = "docker-tag"
+
+	// IDDockerImport imports a flat tarball as a Docker image
+	IDDockerImport = "docker-import"
+
+	// IDDockerLoad loads a Docker save archive
+	IDDockerLoad = "docker-load"
+
+	// IDDockerRun runs a container (idempotent: creates if absent, starts if stopped)
+	IDDockerRun = "docker-run"
+
+	// IDDockerStop stops a running container
+	IDDockerStop = "docker-stop"
+
+	// IDDockerRestart restarts a container (non-idempotent)
+	IDDockerRestart = "docker-restart"
+
+	// IDDockerRm removes a container
+	IDDockerRm = "docker-rm"
+
+	// IDDockerRmi removes an image
+	IDDockerRmi = "docker-rmi"
+
+	// IDDockerExec executes a command in a running container (non-idempotent)
+	IDDockerExec = "docker-exec"
+
+	// IDDockerPs lists containers (read-only)
+	IDDockerPs = "docker-ps"
+
+	// IDDockerImages lists images (read-only)
+	IDDockerImages = "docker-images"
 )
