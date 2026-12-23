@@ -638,7 +638,6 @@ func TestDockerTagReplacesTargetPointingToDifferentImage(t *testing.T) {
 func dockerLoadIdentityTestConfig(t *testing.T, tagID string) (*[]string, types.Result) {
 	t.Helper()
 	configID := strings.Repeat("a", 64)
-	imageID := "sha256:" + configID
 	manifest := fmt.Sprintf(`[{"Config":"%s.json","RepoTags":["app:v1"]}]`, configID)
 	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
 		switch {
@@ -646,14 +645,12 @@ func dockerLoadIdentityTestConfig(t *testing.T, tagID string) (*[]string, types.
 			return "", nil
 		case cmd.Command == "test -f '/tmp/images.tar'":
 			return "", nil
-		case cmd.Command == "tar -xOf '/tmp/images.tar' manifest.json":
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'manifest.json'":
 			return manifest, nil
-		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' '%s.json'", configID):
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s.json'", configID):
 			return `{"os":"linux","architecture":"amd64"}`, nil
-		case cmd.Command == fmt.Sprintf("docker image inspect --format '{{.Id}}' '%s'", imageID):
-			return imageID + "\n", nil
-		case cmd.Command == "docker image inspect --format '{{.Id}}' 'app:v1'":
-			return tagID + "\n", nil
+		case cmd.Command == "docker image inspect 'app:v1'":
+			return fmt.Sprintf(`[{"Id":"%s"}]`, tagID), nil
 		case strings.HasPrefix(cmd.Command, "docker load "):
 			return "Loaded image: app:v1", nil
 		default:
@@ -691,6 +688,69 @@ func TestDockerLoadReloadsWhenTagPointsToDifferentImage(t *testing.T) {
 	}
 	if !commandsContain(*commands, "docker load -i '/tmp/images.tar'") {
 		t.Errorf("expected docker load command in %#v", *commands)
+	}
+}
+
+func TestReadArchiveMemberTerminatesTarOptionParsing(t *testing.T) {
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		return "{}", nil
+	})
+
+	member := "--checkpoint-action=exec=sh"
+	_, err := readArchiveMember(dockerTestConfig(), "/tmp/images.tar", member, "Read test member")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	expected := "tar -xOf '/tmp/images.tar' -- '--checkpoint-action=exec=sh'"
+	if len(*commands) != 1 || (*commands)[0] != expected {
+		t.Errorf("expected command %q, got %#v", expected, *commands)
+	}
+}
+
+func TestDockerLoadSkipsWhenContainerdManifestAlreadyInMultiplatformTag(t *testing.T) {
+	configHex := strings.Repeat("c", 64)
+	targetID := dockerTestImageID("a")
+	manifestID := dockerTestImageID("d")
+	existingTargetID := dockerTestImageID("e")
+	legacyManifest := fmt.Sprintf(`[{"Config":"blobs/sha256/%s","RepoTags":["app:v1"],"Layers":[]}]`, configHex)
+	indexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":%q,"annotations":{"io.containerd.image.name":"docker.io/library/app:v1"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"annotations":{"io.containerd.manifest.subject":%q}}]}`, targetID, dockerTestImageID("f"), manifestID)
+	nestedIndexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"amd64"}}]}`, manifestID)
+	targetBlob := "blobs/sha256/" + strings.TrimPrefix(targetID, "sha256:")
+
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "test -f '/tmp/images.tar'":
+			return "", nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'manifest.json'":
+			return legacyManifest, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- 'blobs/sha256/%s'", configHex):
+			return `{"os":"linux","architecture":"amd64"}`, nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'index.json'":
+			return indexJSON, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", targetBlob):
+			return nestedIndexJSON, nil
+		case cmd.Command == "docker image inspect 'docker.io/library/app:v1'":
+			return fmt.Sprintf(`[{"Id":%q,"Descriptor":{"digest":%q}}]`, existingTargetID, existingTargetID), nil
+		case cmd.Command == "docker image inspect --platform 'linux/amd64' 'docker.io/library/app:v1'":
+			return fmt.Sprintf(`[{"Id":%q,"Descriptor":{"digest":%q}}]`, manifestID, manifestID), nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerLoad().SetTarball("/tmp/images.tar")
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if result.Changed {
+		t.Error("expected existing platform manifest inside a multi-platform tag to be unchanged")
+	}
+	if commandsContain(*commands, "docker load ") {
+		t.Errorf("docker load must not narrow a multi-platform tag containing the archive manifest: %#v", *commands)
 	}
 }
 

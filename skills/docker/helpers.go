@@ -285,22 +285,40 @@ func imagePlatform(cfg types.NodeConfig, image string) string {
 	return platform
 }
 
-// platformParts splits os/architecture[/variant] into lowercase components.
+// platformParts splits os/architecture[/variant] into lowercase components
+// and normalizes common architecture aliases accepted by containerd.
 func platformParts(value string) (string, string, string) {
 	parts := strings.Split(strings.ToLower(strings.TrimSpace(value)), "/")
 	if len(parts) < 2 || len(parts) > 3 {
 		return "", "", ""
 	}
+	osName := parts[0]
+	if osName == "macos" {
+		osName = "darwin"
+	}
+	arch := parts[1]
+	switch arch {
+	case "x86_64", "x86-64":
+		arch = "amd64"
+	case "aarch64":
+		arch = "arm64"
+	case "armhf":
+		arch = "arm"
+	case "i386":
+		arch = "386"
+	}
 	variant := ""
 	if len(parts) == 3 {
 		variant = parts[2]
 	}
-	return parts[0], parts[1], variant
+	return osName, arch, variant
 }
 
-// platformMatches reports whether an actual image platform satisfies a
-// requested platform. A request without a variant accepts any variant for the
-// requested OS and architecture.
+// platformMatches reports whether two platform specifications identify the
+// same Docker platform. Docker represents the default amd64/v1, arm/v7, and
+// arm64/v8 variants without a variant suffix, so those forms are equivalent.
+// Other variant mismatches are treated as different platforms; callers then
+// let Docker perform the operation instead of guessing compatibility rules.
 func platformMatches(actual, requested string) bool {
 	actualOS, actualArch, actualVariant := platformParts(actual)
 	requestedOS, requestedArch, requestedVariant := platformParts(requested)
@@ -310,7 +328,31 @@ func platformMatches(actual, requested string) bool {
 	if actualOS != requestedOS || actualArch != requestedArch {
 		return false
 	}
-	return requestedVariant == "" || requestedVariant == actualVariant
+	if actualArch == "amd64" {
+		if actualVariant == "v1" {
+			actualVariant = ""
+		}
+		if requestedVariant == "v1" {
+			requestedVariant = ""
+		}
+	}
+	if actualArch == "arm" {
+		if actualVariant == "v7" {
+			actualVariant = ""
+		}
+		if requestedVariant == "v7" {
+			requestedVariant = ""
+		}
+	}
+	if actualArch == "arm64" {
+		if actualVariant == "v8" {
+			actualVariant = ""
+		}
+		if requestedVariant == "v8" {
+			requestedVariant = ""
+		}
+	}
+	return requestedVariant == actualVariant
 }
 
 // imageExistsForPlatform checks image existence and, when requested, verifies
@@ -327,14 +369,25 @@ func imageExistsForPlatform(cfg types.NodeConfig, image, platform string) bool {
 	return actual != "" && platformMatches(actual, platform)
 }
 
-// archiveImageEntry describes one image entry in a docker save archive.
-type archiveImageEntry struct {
-	ID       string
-	RepoTags []string
+// archiveImageManifest describes one platform-specific manifest referenced by
+// an OCI archive target.
+type archiveImageManifest struct {
+	Digest   string
 	Platform string
 }
 
-// archiveConfigID derives the image ID from a docker save config filename.
+// archiveImageEntry describes one image or tagged image target in a docker
+// save archive. ID is the classic config identity, while TargetID and
+// Manifests are the OCI identities used by containerd-backed Docker stores.
+type archiveImageEntry struct {
+	ID        string
+	TargetID  string
+	RepoTags  []string
+	Platform  string
+	Manifests []archiveImageManifest
+}
+
+// archiveConfigID derives the classic image ID from a docker save config filename.
 func archiveConfigID(configPath string) string {
 	base := path.Base(configPath)
 	id := strings.TrimSuffix(base, ".json")
@@ -356,30 +409,86 @@ func normalizeImageID(id string) string {
 	if len(id) == 64 && !strings.Contains(id, ":") {
 		return "sha256:" + strings.ToLower(id)
 	}
-	return id
+	return strings.ToLower(id)
 }
 
-// loadArchiveEntries extracts image identities from a docker save archive on
-// the remote host. Platform metadata is best-effort; entries with unknown
-// platforms are treated conservatively by the caller.
-func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEntry, error) {
+// readArchiveMember reads one member from a docker save archive. The `--`
+// separator is required: archive metadata controls the member name, and shell
+// quoting alone does not prevent tar from parsing a leading dash as an option.
+func readArchiveMember(cfg types.NodeConfig, tarball, member, description string) (string, error) {
+	if member == "" {
+		return "", fmt.Errorf("archive member name is empty")
+	}
 	cmd := dockerCommand(
-		fmt.Sprintf("tar -xOf %s manifest.json", skills.ShellEscapeArg(tarball)),
-		"Read image archive manifest: "+tarball,
+		fmt.Sprintf("tar -xOf %s -- %s", skills.ShellEscapeArg(tarball), skills.ShellEscapeArg(member)),
+		description,
 	)
 	output, err := ssh.Run(cfg, cmd)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read image archive manifest: %w", err)
+		return "", err
 	}
+	return output, nil
+}
 
-	var manifest []struct {
-		Config   string   `json:"Config"`
-		RepoTags []string `json:"RepoTags"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &manifest); err != nil {
-		return nil, fmt.Errorf("failed to parse image archive manifest: %w", err)
-	}
+// dockerSaveManifestEntry is the legacy Docker compatibility entry in manifest.json.
+type dockerSaveManifestEntry struct {
+	Config   string   `json:"Config"`
+	RepoTags []string `json:"RepoTags"`
+}
 
+// archivePlatform is the subset of an OCI platform needed for identity matching.
+type archivePlatform struct {
+	OS           string `json:"os"`
+	Architecture string `json:"architecture"`
+	Variant      string `json:"variant"`
+}
+
+// String formats an OCI platform as os/architecture[/variant].
+func (p archivePlatform) String() string {
+	if p.OS == "" || p.Architecture == "" {
+		return ""
+	}
+	platform := strings.ToLower(p.OS + "/" + p.Architecture)
+	if p.Variant != "" {
+		platform += "/" + strings.ToLower(p.Variant)
+	}
+	return platform
+}
+
+// archiveOCIDescriptor is the subset of an OCI descriptor present in image archives.
+type archiveOCIDescriptor struct {
+	MediaType   string            `json:"mediaType"`
+	Digest      string            `json:"digest"`
+	Platform    archivePlatform   `json:"platform"`
+	Annotations map[string]string `json:"annotations"`
+}
+
+// archiveOCIIndex is an OCI image index or manifest list.
+type archiveOCIIndex struct {
+	Manifests []archiveOCIDescriptor `json:"manifests"`
+}
+
+// normalizeDockerReference expands unqualified Docker references to the form
+// used in containerd archive annotations.
+func normalizeDockerReference(reference string) string {
+	reference = strings.TrimSpace(reference)
+	if reference == "" {
+		return ""
+	}
+	if !strings.Contains(reference, "/") {
+		return "docker.io/library/" + reference
+	}
+	first := strings.SplitN(reference, "/", 2)[0]
+	if first != "localhost" && !strings.ContainsAny(first, ".:") {
+		return "docker.io/" + reference
+	}
+	return reference
+}
+
+// parseLegacyArchiveEntries parses manifest.json entries and reads their
+// config metadata. These entries remain necessary both for old Docker archives
+// and as the config-digest fallback for classic Docker image stores.
+func parseLegacyArchiveEntries(cfg types.NodeConfig, tarball string, manifest []dockerSaveManifestEntry) []archiveImageEntry {
 	entries := make([]archiveImageEntry, 0, len(manifest))
 	for _, item := range manifest {
 		entry := archiveImageEntry{
@@ -387,25 +496,126 @@ func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEnt
 			RepoTags: item.RepoTags,
 		}
 		if item.Config != "" {
-			configCmd := dockerCommand(
-				fmt.Sprintf("tar -xOf %s %s", skills.ShellEscapeArg(tarball), skills.ShellEscapeArg(item.Config)),
-				"Read image archive config: "+item.Config,
-			)
-			if configOutput, err := ssh.Run(cfg, configCmd); err == nil {
+			if configOutput, err := readArchiveMember(cfg, tarball, item.Config, "Read image archive config: "+item.Config); err == nil {
 				var imageConfig struct {
 					OS           string `json:"os"`
 					Architecture string `json:"architecture"`
 					Variant      string `json:"variant"`
 				}
-				if json.Unmarshal([]byte(strings.TrimSpace(configOutput)), &imageConfig) == nil && imageConfig.OS != "" && imageConfig.Architecture != "" {
-					entry.Platform = imageConfig.OS + "/" + imageConfig.Architecture
-					if imageConfig.Variant != "" {
-						entry.Platform += "/" + imageConfig.Variant
-					}
+				if json.Unmarshal([]byte(strings.TrimSpace(configOutput)), &imageConfig) == nil {
+					entry.Platform = archivePlatform{OS: imageConfig.OS, Architecture: imageConfig.Architecture, Variant: imageConfig.Variant}.String()
 				}
 			}
 		}
 		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// ociBlobPath converts an OCI digest into its blob path inside an image archive.
+func ociBlobPath(digest string) string {
+	parts := strings.SplitN(digest, ":", 2)
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+		return ""
+	}
+	return "blobs/" + parts[0] + "/" + parts[1]
+}
+
+// isArchiveIndexMediaType reports whether a descriptor points to an OCI index
+// or Docker manifest list rather than a single-platform image manifest.
+func isArchiveIndexMediaType(mediaType string) bool {
+	return strings.Contains(mediaType, "image.index") || strings.Contains(mediaType, "manifest.list")
+}
+
+// runtimeArchivePlatform filters out attestations and other non-runnable
+// manifest entries, which use the unknown/unknown platform.
+func runtimeArchivePlatform(platform string) bool {
+	osName, arch, _ := platformParts(platform)
+	return osName != "" && arch != "" && osName != "unknown" && arch != "unknown"
+}
+
+// loadArchiveEntries extracts image identities from a docker save archive on
+// the remote host. Modern archives are both Docker- and OCI-compatible; their
+// index.json descriptors carry the manifest or index identities used by
+// containerd-backed stores, while manifest.json carries the config identities
+// used by classic stores.
+func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEntry, error) {
+	manifestOutput, err := readArchiveMember(cfg, tarball, "manifest.json", "Read image archive manifest: "+tarball)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read image archive manifest: %w", err)
+	}
+
+	var dockerManifest []dockerSaveManifestEntry
+	if err := json.Unmarshal([]byte(strings.TrimSpace(manifestOutput)), &dockerManifest); err != nil {
+		return nil, fmt.Errorf("failed to parse image archive manifest: %w", err)
+	}
+	legacyEntries := parseLegacyArchiveEntries(cfg, tarball, dockerManifest)
+
+	indexOutput, err := readArchiveMember(cfg, tarball, "index.json", "Read OCI image archive index: "+tarball)
+	if err != nil {
+		return legacyEntries, nil
+	}
+	var index archiveOCIIndex
+	if err := json.Unmarshal([]byte(strings.TrimSpace(indexOutput)), &index); err != nil || len(index.Manifests) == 0 {
+		return legacyEntries, nil
+	}
+
+	legacyByReference := map[string]archiveImageEntry{}
+	for _, legacyEntry := range legacyEntries {
+		for _, tag := range legacyEntry.RepoTags {
+			legacyByReference[normalizeDockerReference(tag)] = legacyEntry
+		}
+	}
+
+	entries := make([]archiveImageEntry, 0, len(index.Manifests))
+	for _, descriptor := range index.Manifests {
+		reference := descriptor.Annotations["io.containerd.image.name"]
+		descriptorPlatform := descriptor.Platform.String()
+		if reference == "" && !isArchiveIndexMediaType(descriptor.MediaType) && !runtimeArchivePlatform(descriptorPlatform) {
+			// Attestation and subject manifests are ancillary content, not image
+			// targets that docker load tags or resolves independently.
+			continue
+		}
+		entry := archiveImageEntry{TargetID: normalizeImageID(descriptor.Digest)}
+		if reference != "" {
+			entry.RepoTags = []string{reference}
+		}
+		if legacyEntry, ok := legacyByReference[normalizeDockerReference(reference)]; ok {
+			entry.ID = legacyEntry.ID
+			entry.Platform = legacyEntry.Platform
+		} else if len(legacyEntries) == 1 {
+			entry.ID = legacyEntries[0].ID
+			entry.Platform = legacyEntries[0].Platform
+		}
+
+		if isArchiveIndexMediaType(descriptor.MediaType) {
+			blobPath := ociBlobPath(descriptor.Digest)
+			if blobPath != "" {
+				if nestedOutput, err := readArchiveMember(cfg, tarball, blobPath, "Read OCI image index blob: "+descriptor.Digest); err == nil {
+					var nested archiveOCIIndex
+					if json.Unmarshal([]byte(strings.TrimSpace(nestedOutput)), &nested) == nil {
+						for _, child := range nested.Manifests {
+							platform := child.Platform.String()
+							if runtimeArchivePlatform(platform) {
+								entry.Manifests = append(entry.Manifests, archiveImageManifest{
+									Digest:   normalizeImageID(child.Digest),
+									Platform: platform,
+								})
+							}
+						}
+					}
+				}
+			}
+		} else if platform := descriptor.Platform.String(); runtimeArchivePlatform(platform) {
+			entry.Manifests = append(entry.Manifests, archiveImageManifest{
+				Digest:   normalizeImageID(descriptor.Digest),
+				Platform: platform,
+			})
+		}
+		entries = append(entries, entry)
+	}
+	if len(entries) == 0 {
+		return legacyEntries, nil
 	}
 	return entries, nil
 }
@@ -414,26 +624,124 @@ func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEnt
 // optional platform selection. Unknown platforms are included so the load
 // itself can resolve or fail with Docker's own error.
 func archiveEntryMatchesPlatform(entry archiveImageEntry, requested string) bool {
-	if requested == "" || entry.Platform == "" {
+	if requested == "" {
+		return true
+	}
+	for _, manifest := range entry.Manifests {
+		if platformMatches(manifest.Platform, requested) {
+			return true
+		}
+	}
+	if len(entry.Manifests) > 0 {
+		return false
+	}
+	if entry.Platform == "" {
 		return true
 	}
 	return platformMatches(entry.Platform, requested)
 }
 
-// archiveImagePresent reports whether the exact archive image and all of its
-// tags already exist locally.
-func archiveImagePresent(cfg types.NodeConfig, entry archiveImageEntry) bool {
-	if entry.ID == "" {
+// inspectImageIDs returns all directly visible content identities for a local
+// image reference. On containerd-backed stores this includes the target
+// descriptor digest; with a platform argument it identifies the selected
+// platform-specific manifest. Older or classic stores only expose Id.
+func inspectImageIDs(cfg types.NodeConfig, reference, platform string) map[string]bool {
+	parts := []string{"docker", "image", "inspect"}
+	if platform != "" {
+		parts = append(parts, "--platform", skills.ShellEscapeArg(platform))
+	}
+	parts = append(parts, skills.ShellEscapeArg(reference))
+	cmd := dockerCommand(strings.Join(parts, " "), "Inspect image identity: "+reference)
+	output, err := ssh.Run(cfg, cmd)
+	if err != nil {
+		return nil
+	}
+	var inspected []struct {
+		ID         string `json:"Id"`
+		Descriptor struct {
+			Digest string `json:"digest"`
+		} `json:"Descriptor"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &inspected); err != nil || len(inspected) == 0 {
+		return nil
+	}
+	ids := map[string]bool{}
+	if inspected[0].ID != "" {
+		ids[normalizeImageID(inspected[0].ID)] = true
+	}
+	if inspected[0].Descriptor.Digest != "" {
+		ids[normalizeImageID(inspected[0].Descriptor.Digest)] = true
+	}
+	return ids
+}
+
+// imageIDSetHas compares normalized content identities.
+func imageIDSetHas(ids map[string]bool, id string) bool {
+	if id == "" {
 		return false
 	}
-	expectedID := normalizeImageID(entry.ID)
-	localID, err := imageID(cfg, entry.ID)
-	if err != nil || normalizeImageID(localID) != expectedID {
+	return ids[normalizeImageID(id)]
+}
+
+// archiveIdentityPresentForReference reports whether a local image reference
+// either is the exact archive target or already contains the archive's
+// single-platform manifest. The latter check prevents loading a single-platform
+// archive over a multi-platform tag merely because their target digests differ.
+func archiveIdentityPresentForReference(cfg types.NodeConfig, reference string, entry archiveImageEntry, requestedPlatform string) bool {
+	defaultIDs := inspectImageIDs(cfg, reference, "")
+	if len(defaultIDs) == 0 {
+		return false
+	}
+	if imageIDSetHas(defaultIDs, entry.ID) || imageIDSetHas(defaultIDs, entry.TargetID) {
+		return true
+	}
+	if len(entry.Manifests) == 0 {
+		return false
+	}
+
+	var relevant []archiveImageManifest
+	if requestedPlatform != "" {
+		for _, manifest := range entry.Manifests {
+			if platformMatches(manifest.Platform, requestedPlatform) {
+				relevant = append(relevant, manifest)
+			}
+		}
+		if len(relevant) == 0 {
+			return false
+		}
+	} else {
+		if len(entry.Manifests) != 1 {
+			return false
+		}
+		relevant = entry.Manifests
+	}
+
+	for _, manifest := range relevant {
+		platformIDs := inspectImageIDs(cfg, reference, manifest.Platform)
+		if !imageIDSetHas(platformIDs, manifest.Digest) {
+			return false
+		}
+	}
+	return true
+}
+
+// archiveImagePresent reports whether the archive image identity is already
+// available through every tag the archive would create or update.
+func archiveImagePresent(cfg types.NodeConfig, entry archiveImageEntry, requestedPlatform string) bool {
+	if len(entry.RepoTags) == 0 {
+		for _, reference := range []string{entry.TargetID, entry.ID} {
+			if reference == "" {
+				continue
+			}
+			ids := inspectImageIDs(cfg, reference, "")
+			if imageIDSetHas(ids, entry.TargetID) || imageIDSetHas(ids, entry.ID) {
+				return true
+			}
+		}
 		return false
 	}
 	for _, tag := range entry.RepoTags {
-		tagID, err := imageID(cfg, tag)
-		if err != nil || normalizeImageID(tagID) != expectedID {
+		if !archiveIdentityPresentForReference(cfg, tag, entry, requestedPlatform) {
 			return false
 		}
 	}

@@ -60,3 +60,31 @@ func TestSplitCommaValues(t *testing.T) {
 		t.Errorf("expected %#v, got %#v", expected, values)
 	}
 }
+
+func TestArchiveEntryMatchesPlatformNormalizesARM64Variant(t *testing.T) {
+	entry := archiveImageEntry{Platform: "linux/arm64"}
+	if !archiveEntryMatchesPlatform(entry, "linux/arm64/v8") {
+		t.Error("linux/arm64 archive entry should match linux/arm64/v8")
+	}
+}
+
+func TestPlatformMatchesNormalizesDockerDefaultVariants(t *testing.T) {
+	tests := []struct {
+		actual    string
+		requested string
+		expected  bool
+	}{
+		{"linux/arm64", "linux/arm64/v8", true},
+		{"linux/arm64/v8", "linux/arm64", true},
+		{"linux/amd64", "linux/amd64/v1", true},
+		{"linux/arm", "linux/arm/v7", true},
+		{"linux/arm64/v9", "linux/arm64/v8", false},
+		{"linux/arm64", "linux/arm64/v9", false},
+		{"linux/amd64", "linux/arm64", false},
+	}
+	for _, tt := range tests {
+		if got := platformMatches(tt.actual, tt.requested); got != tt.expected {
+			t.Errorf("platformMatches(%q, %q) = %t, expected %t", tt.actual, tt.requested, got, tt.expected)
+		}
+	}
+}

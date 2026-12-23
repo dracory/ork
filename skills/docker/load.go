@@ -53,7 +53,7 @@ func (d *DockerLoad) Check() (bool, error) {
 			continue
 		}
 		matchedEntries = true
-		if !archiveImagePresent(cfg, entry) {
+		if !archiveImagePresent(cfg, entry, platform) {
 			return true, nil
 		}
 	}
