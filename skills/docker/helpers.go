@@ -631,6 +631,63 @@ func ancillaryArchiveDescriptor(descriptor archiveOCIDescriptor) bool {
 	return osName == "unknown" && arch == "unknown"
 }
 
+// archiveDescriptorManifests returns the leaf image manifests reachable from
+// an OCI descriptor. Indexes can reference other indexes, so traversal is
+// recursive; only leaf manifests receive config and layer completeness checks.
+func archiveDescriptorManifests(cfg types.NodeConfig, tarball string, descriptor archiveOCIDescriptor, inheritedPlatform string, members map[string]bool, legacyPlatformByConfigID map[string]string, visiting map[string]bool, depth int) []archiveImageManifest {
+	platform := descriptor.Platform.String()
+	if platform == "" {
+		platform = inheritedPlatform
+	}
+	if !isArchiveIndexMediaType(descriptor.MediaType) {
+		ociManifest, shipped := readArchiveOCIManifest(cfg, tarball, descriptor.Digest, members)
+		manifest := archiveImageManifest{
+			Digest:   normalizeImageID(descriptor.Digest),
+			Platform: platform,
+			Shipped:  shipped,
+		}
+		if shipped {
+			manifest.ConfigID = normalizeImageID(ociManifest.Config.Digest)
+			if manifest.Platform == "" {
+				manifest.Platform = legacyPlatformByConfigID[manifest.ConfigID]
+			}
+		}
+		return []archiveImageManifest{manifest}
+	}
+
+	unshippedIndex := []archiveImageManifest{{
+		Digest:   normalizeImageID(descriptor.Digest),
+		Platform: platform,
+		Shipped:  false,
+	}}
+	if depth >= 16 || descriptor.Digest == "" || visiting[descriptor.Digest] {
+		return unshippedIndex
+	}
+	blobPath := ociBlobPath(descriptor.Digest)
+	if blobPath == "" || !members[blobPath] {
+		return unshippedIndex
+	}
+	output, err := readArchiveMember(cfg, tarball, blobPath, "Read OCI image index blob: "+descriptor.Digest)
+	if err != nil {
+		return unshippedIndex
+	}
+	var index archiveOCIIndex
+	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &index); err != nil {
+		return unshippedIndex
+	}
+
+	visiting[descriptor.Digest] = true
+	defer delete(visiting, descriptor.Digest)
+	manifests := []archiveImageManifest{}
+	for _, child := range index.Manifests {
+		if ancillaryArchiveDescriptor(child) {
+			continue
+		}
+		manifests = append(manifests, archiveDescriptorManifests(cfg, tarball, child, platform, members, legacyPlatformByConfigID, visiting, depth+1)...)
+	}
+	return manifests
+}
+
 // loadArchiveEntries extracts image identities from a docker save archive on
 // the remote host. Modern archives are both Docker- and OCI-compatible; their
 // index.json descriptors carry the manifest or index identities used by
@@ -687,40 +744,7 @@ func loadArchiveEntries(cfg types.NodeConfig, tarball string, useOCI bool) ([]ar
 			entry.RepoTags = []string{reference}
 		}
 
-		addManifest := func(digest, platform string) {
-			ociManifest, shipped := readArchiveOCIManifest(cfg, tarball, digest, members)
-			archiveManifest := archiveImageManifest{
-				Digest:   normalizeImageID(digest),
-				Platform: platform,
-				Shipped:  shipped,
-			}
-			if shipped {
-				archiveManifest.ConfigID = normalizeImageID(ociManifest.Config.Digest)
-				if archiveManifest.Platform == "" {
-					archiveManifest.Platform = legacyPlatformByConfigID[archiveManifest.ConfigID]
-				}
-			}
-			entry.Manifests = append(entry.Manifests, archiveManifest)
-		}
-
-		if isArchiveIndexMediaType(descriptor.MediaType) {
-			blobPath := ociBlobPath(descriptor.Digest)
-			if blobPath != "" && members[blobPath] {
-				if nestedOutput, err := readArchiveMember(cfg, tarball, blobPath, "Read OCI image index blob: "+descriptor.Digest); err == nil {
-					var nested archiveOCIIndex
-					if json.Unmarshal([]byte(strings.TrimSpace(nestedOutput)), &nested) == nil {
-						for _, child := range nested.Manifests {
-							if ancillaryArchiveDescriptor(child) {
-								continue
-							}
-							addManifest(child.Digest, child.Platform.String())
-						}
-					}
-				}
-			}
-		} else {
-			addManifest(descriptor.Digest, descriptor.Platform.String())
-		}
+		entry.Manifests = archiveDescriptorManifests(cfg, tarball, descriptor, entry.Platform, members, legacyPlatformByConfigID, map[string]bool{}, 0)
 		entries = append(entries, entry)
 	}
 

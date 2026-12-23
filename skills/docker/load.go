@@ -40,7 +40,7 @@ func (d *DockerLoad) Check() (bool, error) {
 	}
 
 	platform := d.GetArg(ArgPlatform)
-	useOCI := dockerStore(cfg) != dockerImageStoreClassic || platform != ""
+	useOCI := dockerStore(cfg) != dockerImageStoreClassic
 	entries, err := loadArchiveEntries(cfg, tarball, useOCI)
 	if err != nil || len(entries) == 0 {
 		// Identity cannot be established safely. Let docker load run so it can
