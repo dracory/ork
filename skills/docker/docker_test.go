@@ -526,6 +526,10 @@ func dockerTestImageID(hexDigit string) string {
 	return "sha256:" + strings.Repeat(hexDigit, 64)
 }
 
+func dockerTestBlobPath(imageID string) string {
+	return "blobs/sha256/" + strings.TrimPrefix(imageID, "sha256:")
+}
+
 func TestDockerRunForcePreparesImageBeforeRemovingContainer(t *testing.T) {
 	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
 		switch cmd.Command {
@@ -722,7 +726,7 @@ func TestDockerLoadSkipsWhenContainerdManifestAlreadyInMultiplatformTag(t *testi
 	nestedIndexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"arm64"}}]}`, manifestID, dockerTestImageID("2"))
 	targetBlob := "blobs/sha256/" + strings.TrimPrefix(targetID, "sha256:")
 	manifestBlob := "blobs/sha256/" + strings.TrimPrefix(manifestID, "sha256:")
-	members := "manifest.json\nindex.json\n" + targetBlob + "\n" + manifestBlob + "\n"
+	members := "manifest.json\nindex.json\n" + targetBlob + "\n" + manifestBlob + "\n" + "blobs/sha256/" + configHex + "\n"
 
 	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
 		switch {
@@ -777,7 +781,7 @@ func TestDockerLoadReloadsWhenIndexMatchesButRequestedPlatformIsMissing(t *testi
 	targetBlob := "blobs/sha256/" + strings.TrimPrefix(targetID, "sha256:")
 	amd64Blob := "blobs/sha256/" + strings.TrimPrefix(amd64ManifestID, "sha256:")
 	arm64Blob := "blobs/sha256/" + strings.TrimPrefix(arm64ManifestID, "sha256:")
-	members := "manifest.json\nindex.json\n" + targetBlob + "\n" + amd64Blob + "\n" + arm64Blob + "\n"
+	members := "manifest.json\nindex.json\n" + targetBlob + "\n" + amd64Blob + "\n" + arm64Blob + "\n" + "blobs/sha256/" + amd64ConfigHex + "\n" + "blobs/sha256/" + arm64ConfigHex + "\n"
 
 	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
 		switch {
@@ -841,7 +845,7 @@ func TestDockerLoadChecksUntaggedImagesInMixedArchive(t *testing.T) {
 	untaggedTargetBlob := "blobs/sha256/" + strings.TrimPrefix(untaggedTargetID, "sha256:")
 	taggedManifestBlob := "blobs/sha256/" + strings.TrimPrefix(taggedManifestID, "sha256:")
 	untaggedManifestBlob := "blobs/sha256/" + strings.TrimPrefix(untaggedManifestID, "sha256:")
-	members := "manifest.json\nindex.json\n" + taggedTargetBlob + "\n" + untaggedTargetBlob + "\n" + taggedManifestBlob + "\n" + untaggedManifestBlob + "\n"
+	members := "manifest.json\nindex.json\n" + taggedTargetBlob + "\n" + untaggedTargetBlob + "\n" + taggedManifestBlob + "\n" + untaggedManifestBlob + "\n" + "blobs/sha256/" + taggedConfigHex + "\n" + "blobs/sha256/" + untaggedConfigHex + "\n"
 
 	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
 		switch {
@@ -891,6 +895,181 @@ func TestDockerLoadChecksUntaggedImagesInMixedArchive(t *testing.T) {
 	}
 	if !commandsContain(*commands, "docker load -i '/tmp/images.tar'") {
 		t.Errorf("expected docker load command in %#v", *commands)
+	}
+}
+
+func TestDockerLoadExplicitPlatformChecksImageWithUnshippedAdvertisedVariant(t *testing.T) {
+	webTargetID := dockerTestImageID("a")
+	workerTargetID := dockerTestImageID("b")
+	webAMD64ID := dockerTestImageID("1")
+	webARM64ID := dockerTestImageID("2")
+	workerAMD64ID := dockerTestImageID("3")
+	workerARM64ID := dockerTestImageID("4")
+	indexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":%q,"annotations":{"io.containerd.image.name":"docker.io/library/web:v1"}},{"mediaType":"application/vnd.oci.image.index.v1+json","digest":%q,"annotations":{"io.containerd.image.name":"docker.io/library/worker:v1"}}]}`, webTargetID, workerTargetID)
+	webNestedJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"arm64"}}]}`, webAMD64ID, webARM64ID)
+	workerNestedJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"arm64"}}]}`, workerAMD64ID, workerARM64ID)
+	webTargetBlob := dockerTestBlobPath(webTargetID)
+	workerTargetBlob := dockerTestBlobPath(workerTargetID)
+	webAMD64Blob := dockerTestBlobPath(webAMD64ID)
+	webARM64Blob := dockerTestBlobPath(webARM64ID)
+	workerAMD64Blob := dockerTestBlobPath(workerAMD64ID)
+	members := strings.Join([]string{"manifest.json", "index.json", webTargetBlob, workerTargetBlob, webAMD64Blob, webARM64Blob, workerAMD64Blob, dockerTestBlobPath(dockerTestImageID("c")), dockerTestBlobPath(dockerTestImageID("d")), dockerTestBlobPath(dockerTestImageID("e"))}, "\n") + "\n"
+
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "docker info --format '{{.Driver}} {{json .DriverStatus}}'":
+			return `overlayfs [["driver-type","io.containerd.snapshotter.v1"]]`, nil
+		case cmd.Command == "test -f '/tmp/images.tar'":
+			return "", nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'manifest.json'":
+			return `[]`, nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'index.json'":
+			return indexJSON, nil
+		case cmd.Command == "tar -tf '/tmp/images.tar'":
+			return members, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", webTargetBlob):
+			return webNestedJSON, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", workerTargetBlob):
+			return workerNestedJSON, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", webAMD64Blob):
+			return fmt.Sprintf(`{"config":{"digest":%q}}`, dockerTestImageID("c")), nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", webARM64Blob):
+			return fmt.Sprintf(`{"config":{"digest":%q}}`, dockerTestImageID("d")), nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", workerAMD64Blob):
+			return fmt.Sprintf(`{"config":{"digest":%q}}`, dockerTestImageID("e")), nil
+		case cmd.Command == "docker image inspect 'docker.io/library/web:v1'":
+			return fmt.Sprintf(`[{"Id":%q,"Descriptor":{"digest":%q}}]`, webTargetID, webTargetID), nil
+		case cmd.Command == "docker image inspect --platform 'linux/arm64' 'docker.io/library/web:v1'":
+			return fmt.Sprintf(`[{"Id":%q,"Descriptor":{"digest":%q}}]`, webARM64ID, webARM64ID), nil
+		case cmd.Command == "docker image inspect 'docker.io/library/worker:v1'":
+			return "", fmt.Errorf("worker absent")
+		case strings.HasPrefix(cmd.Command, "docker load "):
+			return "Loaded image", nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerLoad().SetTarball("/tmp/images.tar").SetPlatform("linux/arm64")
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if !result.Changed {
+		t.Error("expected load when an advertised requested platform is not shipped for another archive image")
+	}
+	expected := "docker load -i '/tmp/images.tar' --platform 'linux/arm64'"
+	if !commandsContain(*commands, expected) {
+		t.Errorf("expected platform load command %q in %#v", expected, *commands)
+	}
+}
+
+func TestLoadArchiveEntriesKeepsSharedCompatibilityTagsScoped(t *testing.T) {
+	sharedConfigHex := strings.Repeat("c", 64)
+	stableTargetID := dockerTestImageID("a")
+	testTargetID := dockerTestImageID("b")
+	sharedAMD64ID := dockerTestImageID("1")
+	stableARM64ID := dockerTestImageID("2")
+	testARM64ID := dockerTestImageID("3")
+	legacyManifest := fmt.Sprintf(`[{"Config":"blobs/sha256/%s","RepoTags":["app:stable"],"Layers":[]},{"Config":"blobs/sha256/%s","RepoTags":["app:test"],"Layers":[]}]`, sharedConfigHex, sharedConfigHex)
+	indexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":%q,"annotations":{"io.containerd.image.name":"docker.io/library/app:stable"}},{"mediaType":"application/vnd.oci.image.index.v1+json","digest":%q,"annotations":{"io.containerd.image.name":"docker.io/library/app:test"}}]}`, stableTargetID, testTargetID)
+	stableNestedJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"arm64"}}]}`, sharedAMD64ID, stableARM64ID)
+	testNestedJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"arm64"}}]}`, sharedAMD64ID, testARM64ID)
+	stableTargetBlob := dockerTestBlobPath(stableTargetID)
+	testTargetBlob := dockerTestBlobPath(testTargetID)
+	sharedAMD64Blob := dockerTestBlobPath(sharedAMD64ID)
+	stableARM64Blob := dockerTestBlobPath(stableARM64ID)
+	testARM64Blob := dockerTestBlobPath(testARM64ID)
+	members := strings.Join([]string{"manifest.json", "index.json", stableTargetBlob, testTargetBlob, sharedAMD64Blob, stableARM64Blob, testARM64Blob, "blobs/sha256/" + sharedConfigHex, dockerTestBlobPath(dockerTestImageID("4")), dockerTestBlobPath(dockerTestImageID("5"))}, "\n") + "\n"
+
+	mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'manifest.json'":
+			return legacyManifest, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- 'blobs/sha256/%s'", sharedConfigHex):
+			return `{"os":"linux","architecture":"amd64"}`, nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'index.json'":
+			return indexJSON, nil
+		case cmd.Command == "tar -tf '/tmp/images.tar'":
+			return members, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", stableTargetBlob):
+			return stableNestedJSON, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", testTargetBlob):
+			return testNestedJSON, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", sharedAMD64Blob):
+			return fmt.Sprintf(`{"config":{"digest":"sha256:%s"}}`, sharedConfigHex), nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", stableARM64Blob):
+			return fmt.Sprintf(`{"config":{"digest":%q}}`, dockerTestImageID("4")), nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", testARM64Blob):
+			return fmt.Sprintf(`{"config":{"digest":%q}}`, dockerTestImageID("5")), nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	entries, err := loadArchiveEntries(dockerTestConfig(), "/tmp/images.tar", true)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("expected two OCI entries, got %#v", entries)
+	}
+	expectedTags := map[string]string{
+		stableTargetID: "docker.io/library/app:stable",
+		testTargetID:   "docker.io/library/app:test",
+	}
+	for _, entry := range entries {
+		expectedTag := expectedTags[entry.TargetID]
+		if expectedTag == "" {
+			t.Fatalf("unexpected archive target %q", entry.TargetID)
+		}
+		if len(entry.RepoTags) != 1 || entry.RepoTags[0] != expectedTag {
+			t.Errorf("expected tags for %s to be scoped to %q, got %#v", entry.TargetID, expectedTag, entry.RepoTags)
+		}
+	}
+}
+
+func TestDockerLoadUsesCompatibilityEntryOnClassicStore(t *testing.T) {
+	configHex := strings.Repeat("c", 64)
+	configID := "sha256:" + configHex
+	legacyManifest := fmt.Sprintf(`[{"Config":"blobs/sha256/%s","RepoTags":["app:v1"],"Layers":[]}]`, configHex)
+
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "docker info --format '{{.Driver}} {{json .DriverStatus}}'":
+			return "overlay2 null", nil
+		case cmd.Command == "test -f '/tmp/images.tar'":
+			return "", nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'manifest.json'":
+			return legacyManifest, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- 'blobs/sha256/%s'", configHex):
+			return `{"os":"linux","architecture":"amd64"}`, nil
+		case cmd.Command == "docker image inspect 'app:v1'":
+			return fmt.Sprintf(`[{"Id":%q}]`, configID), nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerLoad().SetTarball("/tmp/images.tar")
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if result.Changed {
+		t.Error("expected classic store compatibility image to be unchanged")
+	}
+	if commandsContain(*commands, "docker load ") {
+		t.Errorf("classic store must not repeatedly load an installed compatibility image: %#v", *commands)
+	}
+	if commandsContain(*commands, "tar -tf '/tmp/images.tar'") {
+		t.Errorf("classic store check should not need OCI archive member inspection: %#v", *commands)
 	}
 }
 

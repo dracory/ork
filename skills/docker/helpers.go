@@ -98,6 +98,32 @@ func dockerInstalled(cfg types.NodeConfig) bool {
 	return err == nil
 }
 
+type dockerImageStore int
+
+const (
+	dockerImageStoreUnknown dockerImageStore = iota
+	dockerImageStoreClassic
+	dockerImageStoreContainerd
+)
+
+// dockerStore identifies whether Docker uses the classic image store or the
+// containerd-backed store. Unknown is treated conservatively as containerd by
+// callers because config IDs alone cannot prove multi-platform availability.
+func dockerStore(cfg types.NodeConfig) dockerImageStore {
+	cmd := dockerCommand("docker info --format '{{.Driver}} {{json .DriverStatus}}'", "Inspect Docker image store")
+	output, err := ssh.Run(cfg, cmd)
+	if err != nil {
+		return dockerImageStoreUnknown
+	}
+	if strings.Contains(output, "io.containerd.snapshotter.v1") {
+		return dockerImageStoreContainerd
+	}
+	if strings.TrimSpace(output) != "" {
+		return dockerImageStoreClassic
+	}
+	return dockerImageStoreUnknown
+}
+
 // remoteFileExists checks whether a file exists on the remote host.
 func remoteFileExists(cfg types.NodeConfig, path string) bool {
 	cmd := dockerCommand(
@@ -375,6 +401,7 @@ type archiveImageManifest struct {
 	Digest   string
 	ConfigID string
 	Platform string
+	Shipped  bool
 }
 
 // archiveImageEntry describes one image or tagged image target in a docker
@@ -473,7 +500,8 @@ type archiveOCIIndex struct {
 // archiveOCIManifest is the subset of an OCI image manifest needed to match
 // the compatibility metadata in docker save archives.
 type archiveOCIManifest struct {
-	Config archiveOCIDescriptor `json:"config"`
+	Config archiveOCIDescriptor   `json:"config"`
+	Layers []archiveOCIDescriptor `json:"layers"`
 }
 
 // normalizeDockerReference expands unqualified Docker references to the form
@@ -554,9 +582,9 @@ func listArchiveMembers(cfg types.NodeConfig, tarball string) (map[string]bool, 
 	return members, nil
 }
 
-// readArchiveOCIManifest reads a platform manifest when its blob is shipped in
-// the archive. Indexes can reference platforms whose blobs were never exported,
-// so physical presence must be established before requiring local availability.
+// readArchiveOCIManifest reads a platform manifest when its blob is present in
+// the archive. The boolean is true only when its config and layer blobs are
+// shipped too; indexes can advertise platforms whose data was never exported.
 func readArchiveOCIManifest(cfg types.NodeConfig, tarball, digest string, members map[string]bool) (archiveOCIManifest, bool) {
 	blobPath := ociBlobPath(digest)
 	if blobPath == "" || !members[blobPath] {
@@ -569,6 +597,16 @@ func readArchiveOCIManifest(cfg types.NodeConfig, tarball, digest string, member
 	var manifest archiveOCIManifest
 	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &manifest); err != nil {
 		return archiveOCIManifest{}, false
+	}
+	configPath := ociBlobPath(manifest.Config.Digest)
+	if configPath == "" || !members[configPath] {
+		return manifest, false
+	}
+	for _, layer := range manifest.Layers {
+		layerPath := ociBlobPath(layer.Digest)
+		if layerPath == "" || !members[layerPath] {
+			return manifest, false
+		}
 	}
 	return manifest, true
 }
@@ -598,7 +636,7 @@ func ancillaryArchiveDescriptor(descriptor archiveOCIDescriptor) bool {
 // index.json descriptors carry the manifest or index identities used by
 // containerd-backed stores, while manifest.json carries the config identities
 // used by classic stores.
-func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEntry, error) {
+func loadArchiveEntries(cfg types.NodeConfig, tarball string, useOCI bool) ([]archiveImageEntry, error) {
 	manifestOutput, err := readArchiveMember(cfg, tarball, "manifest.json", "Read image archive manifest: "+tarball)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read image archive manifest: %w", err)
@@ -609,6 +647,9 @@ func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEnt
 		return nil, fmt.Errorf("failed to parse image archive manifest: %w", err)
 	}
 	legacyEntries := parseLegacyArchiveEntries(cfg, tarball, dockerManifest)
+	if !useOCI {
+		return legacyEntries, nil
+	}
 
 	indexOutput, err := readArchiveMember(cfg, tarball, "index.json", "Read OCI image archive index: "+tarball)
 	if err != nil {
@@ -624,18 +665,13 @@ func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEnt
 		return nil, fmt.Errorf("failed to list image archive members: %w", err)
 	}
 
-	legacyByReference := map[string]int{}
-	legacyByConfigID := map[string]int{}
-	for index, legacyEntry := range legacyEntries {
-		if legacyEntry.ID != "" {
-			legacyByConfigID[legacyEntry.ID] = index
-		}
-		for _, tag := range legacyEntry.RepoTags {
-			legacyByReference[normalizeDockerReference(tag)] = index
+	legacyPlatformByConfigID := map[string]string{}
+	for _, legacyEntry := range legacyEntries {
+		if legacyEntry.ID != "" && legacyEntry.Platform != "" {
+			legacyPlatformByConfigID[legacyEntry.ID] = legacyEntry.Platform
 		}
 	}
 
-	representedLegacy := map[int]bool{}
 	entries := make([]archiveImageEntry, 0, len(index.Manifests))
 	for _, descriptor := range index.Manifests {
 		reference := descriptor.Annotations["io.containerd.image.name"]
@@ -644,55 +680,27 @@ func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEnt
 		}
 		entry := archiveImageEntry{
 			TargetID:             normalizeImageID(descriptor.Digest),
+			Platform:             descriptor.Platform.String(),
 			RequiresContentCheck: true,
 		}
 		if reference != "" {
 			entry.RepoTags = []string{reference}
 		}
 
-		mergeLegacy := func(legacyIndex int) {
-			representedLegacy[legacyIndex] = true
-			legacyEntry := legacyEntries[legacyIndex]
-			if entry.ID == "" {
-				entry.ID = legacyEntry.ID
-			}
-			if entry.Platform == "" {
-				entry.Platform = legacyEntry.Platform
-			}
-			knownReferences := map[string]bool{}
-			for _, tag := range entry.RepoTags {
-				knownReferences[normalizeDockerReference(tag)] = true
-			}
-			for _, tag := range legacyEntry.RepoTags {
-				if normalized := normalizeDockerReference(tag); !knownReferences[normalized] {
-					entry.RepoTags = append(entry.RepoTags, tag)
-					knownReferences[normalized] = true
-				}
-			}
-		}
 		addManifest := func(digest, platform string) {
 			ociManifest, shipped := readArchiveOCIManifest(cfg, tarball, digest, members)
-			if !shipped {
-				return
-			}
 			archiveManifest := archiveImageManifest{
 				Digest:   normalizeImageID(digest),
-				ConfigID: normalizeImageID(ociManifest.Config.Digest),
 				Platform: platform,
+				Shipped:  shipped,
 			}
-			if legacyIndex, ok := legacyByConfigID[archiveManifest.ConfigID]; ok {
-				mergeLegacy(legacyIndex)
+			if shipped {
+				archiveManifest.ConfigID = normalizeImageID(ociManifest.Config.Digest)
 				if archiveManifest.Platform == "" {
-					archiveManifest.Platform = legacyEntries[legacyIndex].Platform
+					archiveManifest.Platform = legacyPlatformByConfigID[archiveManifest.ConfigID]
 				}
 			}
 			entry.Manifests = append(entry.Manifests, archiveManifest)
-		}
-
-		if legacyIndex, ok := legacyByReference[normalizeDockerReference(reference)]; ok {
-			mergeLegacy(legacyIndex)
-		} else if len(legacyEntries) == 1 {
-			mergeLegacy(0)
 		}
 
 		if isArchiveIndexMediaType(descriptor.MediaType) {
@@ -716,11 +724,6 @@ func loadArchiveEntries(cfg types.NodeConfig, tarball string) ([]archiveImageEnt
 		entries = append(entries, entry)
 	}
 
-	for legacyIndex, legacyEntry := range legacyEntries {
-		if !representedLegacy[legacyIndex] {
-			entries = append(entries, legacyEntry)
-		}
-	}
 	if len(entries) == 0 {
 		return legacyEntries, nil
 	}
@@ -790,10 +793,10 @@ func imageIDSetHas(ids map[string]bool, id string) bool {
 	return ids[normalizeImageID(id)]
 }
 
-// archiveIdentityPresentForReference reports whether the platform data shipped
-// for an archive image is locally available through a reference. OCI target
-// digests establish image identity but not content availability: containerd can
-// retain a multi-platform index while only some referenced platforms are present.
+// archiveIdentityPresentForReference reports whether required archive platform
+// data is locally available through a reference. OCI target digests establish
+// image identity but not content availability: containerd can retain a
+// multi-platform index while only some referenced platforms are present.
 func archiveIdentityPresentForReference(cfg types.NodeConfig, reference string, entry archiveImageEntry, requestedPlatform string) bool {
 	defaultIDs := inspectImageIDs(cfg, reference, "")
 	if len(defaultIDs) == 0 {
@@ -817,7 +820,14 @@ func archiveIdentityPresentForReference(cfg types.NodeConfig, reference string, 
 			return false
 		}
 	} else {
-		relevant = entry.Manifests
+		for _, manifest := range entry.Manifests {
+			if manifest.Shipped {
+				relevant = append(relevant, manifest)
+			}
+		}
+		if len(relevant) == 0 {
+			return false
+		}
 	}
 
 	for _, manifest := range relevant {
@@ -836,7 +846,13 @@ func archiveIdentityPresentForReference(cfg types.NodeConfig, reference string, 
 // available through every tag the archive would create or update.
 func archiveImagePresent(cfg types.NodeConfig, entry archiveImageEntry, requestedPlatform string) bool {
 	if len(entry.RepoTags) == 0 {
-		for _, reference := range []string{entry.TargetID, entry.ID} {
+		references := []string{entry.TargetID, entry.ID}
+		for _, manifest := range entry.Manifests {
+			if manifest.ConfigID != "" {
+				references = append(references, manifest.ConfigID)
+			}
+		}
+		for _, reference := range references {
 			if reference == "" {
 				continue
 			}

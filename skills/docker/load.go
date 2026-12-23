@@ -39,14 +39,15 @@ func (d *DockerLoad) Check() (bool, error) {
 		return false, fmt.Errorf("tarball %s does not exist on the remote host", tarball)
 	}
 
-	entries, err := loadArchiveEntries(cfg, tarball)
+	platform := d.GetArg(ArgPlatform)
+	useOCI := dockerStore(cfg) != dockerImageStoreClassic || platform != ""
+	entries, err := loadArchiveEntries(cfg, tarball, useOCI)
 	if err != nil || len(entries) == 0 {
 		// Identity cannot be established safely. Let docker load run so it can
 		// either import the archive or surface Docker's own archive error.
 		return true, nil
 	}
 
-	platform := d.GetArg(ArgPlatform)
 	matchedEntries := false
 	for _, entry := range entries {
 		if !archiveEntryMatchesPlatform(entry, platform) {
