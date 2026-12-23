@@ -93,7 +93,7 @@ func ShellEscapeArg(s string) string {
 // over config-level settings (cfg.Chdir, cfg.BecomeUser).
 //
 // If Chdir is set, the command is wrapped with cd <dir> && <command>.
-// If BecomeUser is set, the command is wrapped with sudo:
+// If BecomeUser is set and differs from the SSH login, the command is wrapped with sudo:
 //   - If BecomePassword is empty: sudo -H -n -u <user> <command> (fail-fast).
 //   - If BecomePassword is set: sudo -H -S -p "<prompt>" -u <user> bash -c 'echo BECOME-SUCCESS-<id>; <command>'
 //     with prompt-triggered password delivery via ssh.Client.RunWithBecome.
@@ -147,7 +147,17 @@ func Run(cfg types.NodeConfig, cmd types.Command) (string, error) {
 		chdir = cfg.Chdir
 	}
 
-	// Wrap command with sudo if become user is set.
+	// Resolve the SSH user: prefer RootUser (set by Node.SetUser and used by
+	// the persistent Connect() path), falling back to SSHLogin (set by
+	// NodeConfig.WithLogin) for backward compatibility.
+	sshUser := cfg.RootUser
+	if sshUser == "" {
+		sshUser = cfg.SSHLogin
+	}
+
+	// Wrap command with sudo if become user is set and differs from the SSH
+	// login. Escalating to the current user only adds a sudo dependency without
+	// changing the execution identity.
 	// Two paths:
 	//   - No password: sudo -H -n -u <user> <cmd> (fail-fast if a password is
 	//     actually required; backward-compatible with NOPASSWD/cached creds).
@@ -158,7 +168,7 @@ func Run(cfg types.NodeConfig, cmd types.Command) (string, error) {
 	var becomePassword string
 	var becomePrompt string
 	var becomeSuccess string
-	if becomeUser != "" {
+	if becomeUser != "" && becomeUser != sshUser {
 		becomePassword = cfg.BecomePassword
 		if becomePassword == "" {
 			// No password — fail-fast path. -n makes sudo return an error if a
@@ -185,17 +195,6 @@ func Run(cfg types.NodeConfig, cmd types.Command) (string, error) {
 	// Wrap command with cd if chdir is set (outside sudo)
 	if chdir != "" {
 		commandToRun = fmt.Sprintf("cd %s && %s", ShellEscapeArg(chdir), commandToRun)
-	}
-
-	// Resolve the SSH user: prefer RootUser (set by Node.SetUser and used by
-	// the persistent Connect() path), falling back to SSHLogin (set by
-	// NodeConfig.WithLogin) for backward compatibility. Without this, the
-	// one-time RunCommand path would authenticate as an empty user when the
-	// caller used SetUser, while Connect() would succeed — an inconsistency
-	// between the two code paths.
-	sshUser := cfg.RootUser
-	if sshUser == "" {
-		sshUser = cfg.SSHLogin
 	}
 
 	output, err := runSingleCommand(cfg.SSHHost, cfg.SSHPort, sshUser, cfg.SSHKey, types.Command{Command: commandToRun, Description: cmd.Description, Required: cmd.Required, Sensitive: cmd.Sensitive, Stdin: cmd.Stdin}, cfg.KexAlgorithms, cfg.HostKeyAlgorithms, becomePassword, becomePrompt, becomeSuccess)

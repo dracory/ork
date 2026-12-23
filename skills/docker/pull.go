@@ -37,7 +37,7 @@ func (d *DockerPull) Check() (bool, error) {
 	if isTrue(d.GetArg(ArgAlwaysPull)) {
 		return true, nil
 	}
-	return !imageExists(cfg, image), nil
+	return !imageExistsForPlatform(cfg, image, d.GetArg(ArgPlatform)), nil
 }
 
 // Run pulls the requested image.

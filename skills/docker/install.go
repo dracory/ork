@@ -48,21 +48,25 @@ func (d *DockerInstall) Run() types.Result {
 		return types.Result{Changed: false, Message: "Docker already installed and daemon running"}
 	}
 
+	// Apt and service operations need root even when the node itself has no
+	// node-wide escalation configured. ssh.Run skips the sudo wrapper when the
+	// effective SSH login is already root.
+	privilegedCfg := cfg
+	privilegedCfg.BecomeUser = "root"
+
 	prereqResult := types.RunSub(apt.NewPkgInstall().SetPackages(
 		"ca-certificates",
 		"curl",
-		"gnupg",
-	), cfg)
+	), privilegedCfg)
 	if prereqResult.Error != nil {
 		return types.Result{Changed: false, Message: "Failed to install Docker repository prerequisites", Error: prereqResult.Error}
 	}
 
 	commands := []types.Command{
 		dockerCommand("install -m 0755 -d /etc/apt/keyrings", "Create Docker apt keyring directory"),
-		rootShellCommand(`. /etc/os-release && curl -fsSL "https://download.docker.com/linux/${ID}/gpg" | gpg --batch --yes --dearmor -o /etc/apt/keyrings/docker.gpg`, "Add Docker GPG key"),
-		dockerCommand("chmod a+r /etc/apt/keyrings/docker.gpg", "Make Docker GPG key readable by apt"),
-		rootShellCommand(`. /etc/os-release && echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/${ID} ${VERSION_CODENAME} stable" > /etc/apt/sources.list.d/docker.list`, "Add Docker apt repository"),
-		dockerCommand("chmod a+r /etc/apt/sources.list.d/docker.list", "Make Docker repository list readable by apt"),
+		rootShellCommand(`. /etc/os-release && curl -fsSL "https://download.docker.com/linux/${ID}/gpg" -o /etc/apt/keyrings/docker.asc`, "Add Docker GPG key"),
+		dockerCommand("chmod a+r /etc/apt/keyrings/docker.asc", "Make Docker GPG key readable by apt"),
+		rootShellCommand(`. /etc/os-release && tmp=$(mktemp) && printf 'Types: deb\nURIs: https://download.docker.com/linux/%s\nSuites: %s\nComponents: stable\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/docker.asc\n' "$ID" "${UBUNTU_CODENAME:-$VERSION_CODENAME}" "$(dpkg --print-architecture)" > "$tmp" && chmod 0644 "$tmp" && mv "$tmp" /etc/apt/sources.list.d/docker.sources && rm -f /etc/apt/sources.list.d/docker.list`, "Add Docker apt repository"),
 	}
 
 	for _, cmd := range commands {
@@ -80,7 +84,7 @@ func (d *DockerInstall) Run() types.Result {
 		}
 	}
 
-	updateResult := types.RunSub(apt.NewPkgUpdate(), cfg)
+	updateResult := types.RunSub(apt.NewPkgUpdate(), privilegedCfg)
 	if updateResult.Error != nil {
 		return types.Result{Changed: false, Message: "Failed to update apt cache after adding Docker repository", Error: updateResult.Error}
 	}
@@ -91,12 +95,12 @@ func (d *DockerInstall) Run() types.Result {
 		"containerd.io",
 		"docker-buildx-plugin",
 		"docker-compose-plugin",
-	), cfg)
+	), privilegedCfg)
 	if installResult.Error != nil {
 		return types.Result{Changed: false, Message: "Failed to install Docker Engine packages", Error: installResult.Error}
 	}
 
-	enableResult := types.RunSub(systemctl.NewEnable().SetService("docker").SetStart(true), cfg)
+	enableResult := types.RunSub(systemctl.NewEnable().SetService("docker").SetStart(true), privilegedCfg)
 	if enableResult.Error != nil {
 		return types.Result{Changed: false, Message: "Failed to enable and start Docker service", Error: enableResult.Error}
 	}

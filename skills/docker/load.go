@@ -39,17 +39,27 @@ func (d *DockerLoad) Check() (bool, error) {
 		return false, fmt.Errorf("tarball %s does not exist on the remote host", tarball)
 	}
 
-	tags, err := loadArchiveRepoTags(cfg, tarball)
-	if err != nil {
-		return false, err
-	}
-	if len(tags) == 0 {
+	entries, err := loadArchiveEntries(cfg, tarball)
+	if err != nil || len(entries) == 0 {
+		// Identity cannot be established safely. Let docker load run so it can
+		// either import the archive or surface Docker's own archive error.
 		return true, nil
 	}
-	for _, tag := range tags {
-		if !imageExists(cfg, tag) {
+
+	platform := d.GetArg(ArgPlatform)
+	matchedEntries := false
+	for _, entry := range entries {
+		if !archiveEntryMatchesPlatform(entry, platform) {
+			continue
+		}
+		matchedEntries = true
+		if !archiveImagePresent(cfg, entry) {
 			return true, nil
 		}
+	}
+	if !matchedEntries {
+		// Docker load --platform will provide the definitive platform error.
+		return true, nil
 	}
 	return false, nil
 }

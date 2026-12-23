@@ -36,10 +36,15 @@ func (d *DockerTag) Check() (bool, error) {
 	if err := requireDocker(cfg); err != nil {
 		return false, err
 	}
-	if !imageExists(cfg, source) {
+	sourceID, err := imageID(cfg, source)
+	if err != nil {
 		return false, fmt.Errorf("source image %s does not exist locally", source)
 	}
-	return !imageExists(cfg, target), nil
+	targetID, err := imageID(cfg, target)
+	if err != nil {
+		return true, nil
+	}
+	return normalizeImageID(sourceID) != normalizeImageID(targetID), nil
 }
 
 // Run creates the image tag.

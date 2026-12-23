@@ -308,9 +308,9 @@ func TestDockerTagCreatesMissingTarget(t *testing.T) {
 		switch cmd.Command {
 		case "docker info >/dev/null 2>&1":
 			return "", nil
-		case "docker image inspect 'nginx:alpine' >/dev/null 2>&1":
-			return "", nil
-		case "docker image inspect 'nginx:copy' >/dev/null 2>&1":
+		case "docker image inspect --format '{{.Id}}' 'nginx:alpine'":
+			return "sha256:source\n", nil
+		case "docker image inspect --format '{{.Id}}' 'nginx:copy'":
 			return "", errors.New("not found")
 		case "docker tag 'nginx:alpine' 'nginx:copy'":
 			return "", nil
@@ -514,5 +514,231 @@ func TestNonIdempotentSkillsAlwaysNeedChange(t *testing.T) {
 		if !needsChange {
 			t.Errorf("%s should always need change", skill.GetID())
 		}
+	}
+}
+
+func dockerTestImageID(hexDigit string) string {
+	return "sha256:" + strings.Repeat(hexDigit, 64)
+}
+
+func TestDockerRunForcePreparesImageBeforeRemovingContainer(t *testing.T) {
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch cmd.Command {
+		case "docker info >/dev/null 2>&1":
+			return "", nil
+		case "docker image inspect 'app:v2' >/dev/null 2>&1":
+			return "", errors.New("not found")
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerRun().SetName("app").SetImage("app:v2").SetForce(true).SetPull(PullNever)
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error == nil {
+		t.Fatal("expected missing image to fail forced recreation")
+	}
+	for _, command := range *commands {
+		if strings.HasPrefix(command, "docker stop ") || strings.HasPrefix(command, "docker rm ") {
+			t.Fatalf("image preparation failure must not stop or remove the old container; commands: %#v", *commands)
+		}
+	}
+}
+
+func TestDockerRunWaitRechecksAlreadyRunningContainerHealth(t *testing.T) {
+	mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "docker ps --format '{{.Names}}'":
+			return "app\n", nil
+		case strings.HasPrefix(cmd.Command, "docker inspect --format"):
+			return "unhealthy\n", nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerRun().SetName("app").SetImage("app:v1").SetWait(true).SetWaitTimeout(1)
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error == nil {
+		t.Fatal("expected an unhealthy running container to fail the wait")
+	}
+	if result.Changed {
+		t.Error("rechecking health without mutation must not report a change")
+	}
+}
+
+func TestDockerPullRepullsWhenPlatformDiffers(t *testing.T) {
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "docker image inspect 'alpine:latest' >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "docker image inspect 'alpine:latest'":
+			return `[{"Os":"linux","Architecture":"amd64"}]`, nil
+		case cmd.Command == "docker pull --platform 'linux/arm64' 'alpine:latest'":
+			return "pulled", nil
+		case strings.HasPrefix(cmd.Command, "docker image inspect --format '{{json .RepoDigests}}'"):
+			return `null`, nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerPull().SetImage("alpine:latest").SetPlatform("linux/arm64")
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if !result.Changed {
+		t.Error("expected a platform mismatch to pull the requested variant")
+	}
+	if !commandsContain(*commands, "docker pull --platform 'linux/arm64' 'alpine:latest'") {
+		t.Errorf("expected platform-specific pull in %#v", *commands)
+	}
+}
+
+func TestDockerTagReplacesTargetPointingToDifferentImage(t *testing.T) {
+	sourceID := dockerTestImageID("a")
+	targetID := dockerTestImageID("b")
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "docker image inspect --format '{{.Id}}' 'nginx:alpine'":
+			return sourceID + "\n", nil
+		case cmd.Command == "docker image inspect --format '{{.Id}}' 'nginx:copy'":
+			return targetID + "\n", nil
+		case cmd.Command == "docker tag 'nginx:alpine' 'nginx:copy'":
+			return "", nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerTag().SetSource("nginx:alpine").SetTarget("nginx:copy")
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if !result.Changed {
+		t.Error("expected a target pointing to another image to be retagged")
+	}
+	if !commandsContain(*commands, "docker tag 'nginx:alpine' 'nginx:copy'") {
+		t.Errorf("expected docker tag command in %#v", *commands)
+	}
+}
+
+func dockerLoadIdentityTestConfig(t *testing.T, tagID string) (*[]string, types.Result) {
+	t.Helper()
+	configID := strings.Repeat("a", 64)
+	imageID := "sha256:" + configID
+	manifest := fmt.Sprintf(`[{"Config":"%s.json","RepoTags":["app:v1"]}]`, configID)
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "test -f '/tmp/images.tar'":
+			return "", nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' manifest.json":
+			return manifest, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' '%s.json'", configID):
+			return `{"os":"linux","architecture":"amd64"}`, nil
+		case cmd.Command == fmt.Sprintf("docker image inspect --format '{{.Id}}' '%s'", imageID):
+			return imageID + "\n", nil
+		case cmd.Command == "docker image inspect --format '{{.Id}}' 'app:v1'":
+			return tagID + "\n", nil
+		case strings.HasPrefix(cmd.Command, "docker load "):
+			return "Loaded image: app:v1", nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerLoad().SetTarball("/tmp/images.tar")
+	skill.SetNodeConfig(dockerTestConfig())
+	return commands, skill.Run()
+}
+
+func TestDockerLoadSkipsWhenArchiveIdentityAndTagsMatch(t *testing.T) {
+	imageID := dockerTestImageID("a")
+	commands, result := dockerLoadIdentityTestConfig(t, imageID)
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if result.Changed {
+		t.Error("expected exact archive image identity to be unchanged")
+	}
+	if commandsContain(*commands, "docker load ") {
+		t.Errorf("docker load must not execute when identities match: %#v", *commands)
+	}
+}
+
+func TestDockerLoadReloadsWhenTagPointsToDifferentImage(t *testing.T) {
+	otherID := dockerTestImageID("b")
+	commands, result := dockerLoadIdentityTestConfig(t, otherID)
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if !result.Changed {
+		t.Error("expected a reused tag pointing to another image to be reloaded")
+	}
+	if !commandsContain(*commands, "docker load -i '/tmp/images.tar'") {
+		t.Errorf("expected docker load command in %#v", *commands)
+	}
+}
+
+func TestDockerInstallUsesPrivilegedSubstepsAndSingleModernRepository(t *testing.T) {
+	commands := []string{}
+	privilegeViolations := []string{}
+	infoCalls := 0
+	ssh.SetRunFunc(func(cfg types.NodeConfig, cmd types.Command) (string, error) {
+		commands = append(commands, cmd.Command)
+		if strings.Contains(cmd.Command, "apt-get") || strings.Contains(cmd.Command, "dpkg-query") || strings.Contains(cmd.Command, "systemctl") {
+			if cfg.BecomeUser != "root" {
+				privilegeViolations = append(privilegeViolations, cmd.Command)
+			}
+		}
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			infoCalls++
+			if infoCalls == 1 {
+				return "", errors.New("daemon unavailable")
+			}
+			return "", nil
+		case strings.HasPrefix(cmd.Command, "dpkg-query "):
+			return "", errors.New("package missing")
+		default:
+			return "", nil
+		}
+	})
+	t.Cleanup(func() { ssh.SetRunFunc(nil) })
+
+	skill := NewDockerInstall()
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if len(privilegeViolations) > 0 {
+		t.Errorf("apt/systemctl substeps did not request root: %#v", privilegeViolations)
+	}
+	if !commandsContain(commands, "docker.sources") {
+		t.Errorf("expected deb822 docker.sources repository in %#v", commands)
+	}
+	if !commandsContain(commands, "Signed-By: /etc/apt/keyrings/docker.asc") {
+		t.Errorf("expected Docker ascii-armored keyring in %#v", commands)
+	}
+	if !commandsContain(commands, "rm -f /etc/apt/sources.list.d/docker.list") {
+		t.Errorf("expected legacy docker.list cleanup in %#v", commands)
+	}
+	if commandsContain(commands, "signed-by=/etc/apt/keyrings/docker.gpg") {
+		t.Errorf("legacy conflicting repository format must not be written: %#v", commands)
 	}
 }

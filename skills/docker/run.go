@@ -64,7 +64,18 @@ func (d *DockerRun) Run() types.Result {
 		return types.Result{Changed: false, Message: "Failed to check container state", Error: err}
 	}
 	if !needsChange {
+		if isTrue(d.GetArg(ArgWait)) {
+			if err := d.waitForContainer(cfg); err != nil {
+				return types.Result{Changed: false, Message: "Container is running but not healthy: " + name, Error: err}
+			}
+		}
 		return types.Result{Changed: false, Message: "Container already running: " + name}
+	}
+
+	// Prepare the replacement image before any destructive recreation step so
+	// a missing image or failed pull leaves the existing container untouched.
+	if result := d.ensureImage(cfg); result.Error != nil {
+		return result
 	}
 
 	if isTrue(d.GetArg(ArgForce)) && containerExists(cfg, name) {
@@ -77,10 +88,6 @@ func (d *DockerRun) Run() types.Result {
 		if output, err := ssh.Run(cfg, cmd); err != nil {
 			return types.Result{Changed: false, Message: "Failed to remove container for recreation", Error: fmt.Errorf("docker rm failed: %w\nOutput: %s", err, output)}
 		}
-	}
-
-	if result := d.ensureImage(cfg); result.Error != nil {
-		return result
 	}
 
 	startedExisting := false
