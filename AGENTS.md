@@ -28,7 +28,7 @@ Ork is a Go library for SSH-based server automation ("Ansible in Go"). It also s
    - `classifySSHError` — translates raw SSH errors into actionable messages (host key, auth, KEX mismatch, timeout, ...).
    - `exit_error.go` — `ExitError` for non-zero exit codes.
 
-3. **`skills/`** — Built-in skill implementations, each in its own subpackage (`apt`, `caddy`, `dpkg`, `fail2ban`, `fs`, `mariadb`, `ncdu`, `php`, `ping`, `reboot`, `security`, `swap`, `systemctl`, `ufw`, `user`). Each skill:
+3. **`skills/`** — Built-in skill implementations, each in its own subpackage (`apt`, `caddy`, `docker`, `dpkg`, `fail2ban`, `fs`, `mariadb`, `ncdu`, `php`, `ping`, `reboot`, `security`, `swap`, `systemctl`, `ufw`, `user`). Each skill:
    - Embeds `*types.BaseSkill`.
    - Exposes a `NewX` constructor that sets a stable ID (from `skills/constants.go`) and description.
    - Implements `Check()` (idempotency probe) and `Run()` (execute with `Changed` flag).

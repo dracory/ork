@@ -94,6 +94,24 @@ log.Printf("Total: %d, Changed: %d, Failed: %d",
         <tr><td>Apt Status</td><td><code>apt-status</code></td><td>-</td><td>Show available updates</td></tr>
     </table>
 
+    <h3>Docker</h3>
+    <table>
+        <tr><th>Skill</th><th>ID</th><th>Args</th><th>Description</th></tr>
+        <tr><td>Docker Install</td><td><code>docker-install</code></td><td><code>add-docker-group</code> (optional)</td><td>Install Docker Engine on Ubuntu/Debian</td></tr>
+        <tr><td>Docker Pull</td><td><code>docker-pull</code></td><td><code>image</code>, <code>always-pull</code>, <code>platform</code> (optional)</td><td>Pull an image from a registry</td></tr>
+        <tr><td>Docker Tag</td><td><code>docker-tag</code></td><td><code>source</code>, <code>target</code></td><td>Tag a local image</td></tr>
+        <tr><td>Docker Import</td><td><code>docker-import</code></td><td><code>tarball</code>, <code>image</code>, <code>changes</code>, <code>platform</code> (optional)</td><td>Import a flat tarball as an image</td></tr>
+        <tr><td>Docker Load</td><td><code>docker-load</code></td><td><code>tarball</code>, <code>platform</code>, <code>quiet</code> (optional)</td><td>Load a Docker save archive</td></tr>
+        <tr><td>Docker Run</td><td><code>docker-run</code></td><td><code>name</code>, <code>image</code>, <code>ports</code>, <code>env</code>, <code>volumes</code>, <code>network</code>, <code>restart</code>, <code>user</code>, <code>workdir</code>, <code>command</code>, <code>args</code>, <code>force</code>, <code>pull</code>, <code>wait</code> (optional)</td><td>Create or start a container idempotently</td></tr>
+        <tr><td>Docker Stop</td><td><code>docker-stop</code></td><td><code>name</code>, <code>timeout</code>, <code>signal</code> (optional)</td><td>Stop a running container</td></tr>
+        <tr><td>Docker Restart</td><td><code>docker-restart</code></td><td><code>name</code>, <code>timeout</code>, <code>signal</code> (optional)</td><td>Restart a container (non-idempotent)</td></tr>
+        <tr><td>Docker Remove Container</td><td><code>docker-rm</code></td><td><code>name</code>, <code>force</code>, <code>timeout</code>, <code>signal</code> (optional)</td><td>Remove a container</td></tr>
+        <tr><td>Docker Remove Image</td><td><code>docker-rmi</code></td><td><code>image</code>, <code>force</code> (optional)</td><td>Remove an image</td></tr>
+        <tr><td>Docker Exec</td><td><code>docker-exec</code></td><td><code>name</code>, <code>command</code>, <code>args</code>, <code>stdin</code>, <code>env</code>, <code>user</code>, <code>workdir</code>, <code>detach</code> (optional)</td><td>Execute a command in a running container (non-idempotent)</td></tr>
+        <tr><td>Docker PS</td><td><code>docker-ps</code></td><td><code>all</code>, <code>quiet</code>, <code>format</code> (optional)</td><td>List containers (read-only)</td></tr>
+        <tr><td>Docker Images</td><td><code>docker-images</code></td><td><code>all</code>, <code>quiet</code>, <code>format</code> (optional)</td><td>List images (read-only)</td></tr>
+    </table>
+
     <h3>User Management</h3>
     <table>
         <tr><th>Skill</th><th>ID</th><th>Args</th><th>Description</th></tr>

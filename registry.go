@@ -5,6 +5,7 @@ import (
 
 	"github.com/dracory/ork/skills/apt"
 	"github.com/dracory/ork/skills/caddy"
+	"github.com/dracory/ork/skills/docker"
 	"github.com/dracory/ork/skills/dpkg"
 	"github.com/dracory/ork/skills/fail2ban"
 	"github.com/dracory/ork/skills/fs"
@@ -87,6 +88,19 @@ func NewDefaultRegistry() (*types.Registry, error) {
 		caddy.NewHarden(),
 		caddy.NewRestart(),
 		caddy.NewStatus(),
+		docker.NewDockerInstall(),
+		docker.NewDockerPull(),
+		docker.NewDockerTag(),
+		docker.NewDockerImport(),
+		docker.NewDockerLoad(),
+		docker.NewDockerRun(),
+		docker.NewDockerStop(),
+		docker.NewDockerRestart(),
+		docker.NewDockerRm(),
+		docker.NewDockerRmi(),
+		docker.NewDockerExec(),
+		docker.NewDockerPs(),
+		docker.NewDockerImages(),
 		fail2ban.NewFail2banInstall(),
 		fail2ban.NewFail2banStatus(),
 		mariadb.NewBackup(),

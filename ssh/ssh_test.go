@@ -335,6 +335,46 @@ func TestRun_CommandBecomeUser(t *testing.T) {
 	}
 }
 
+// TestRun_BecomeUserSameAsSSHLoginSkipsSudo verifies that escalation is not
+// wrapped in sudo when the SSH session already has the requested identity.
+func TestRun_BecomeUserSameAsSSHLoginSkipsSudo(t *testing.T) {
+	var capturedCmd types.Command
+	var capturedBecomePassword string
+	SetRunSingleCommandFunc(func(host, port, user, key string, cmd types.Command, kexAlgorithms []string, hostKeyAlgorithms []string, becomePassword string, becomePrompt string, becomeSuccess string) (string, error) {
+		capturedCmd = cmd
+		capturedBecomePassword = becomePassword
+		return "output", nil
+	})
+	defer SetRunSingleCommandFunc(nil)
+
+	cfg := types.NodeConfig{
+		SSHHost:        "localhost",
+		SSHPort:        "22",
+		SSHLogin:       "root",
+		SSHKey:         "test",
+		BecomePassword: "unused-secret",
+		IsDryRunMode:   false,
+		Logger:         slog.Default(),
+	}
+
+	cmd := types.Command{
+		Command:    "docker info",
+		BecomeUser: "root",
+		Required:   true,
+	}
+
+	_, err := Run(cfg, cmd)
+	if err != nil {
+		t.Fatalf("expected no error, got: %v", err)
+	}
+	if capturedCmd.Command != "docker info" {
+		t.Errorf("expected command without sudo, got: %s", capturedCmd.Command)
+	}
+	if capturedBecomePassword != "" {
+		t.Error("become password must not be used when no escalation is needed")
+	}
+}
+
 // TestRun_ConfigBecomeUser verifies that config-level BecomeUser is used when command-level is not set.
 func TestRun_ConfigBecomeUser(t *testing.T) {
 	var capturedCmd types.Command
