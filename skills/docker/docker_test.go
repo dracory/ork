@@ -1207,6 +1207,76 @@ func TestDockerLoadTraversesNestedIndexPlatforms(t *testing.T) {
 	}
 }
 
+func TestDockerLoadReadsNestedLeafConfigPlatform(t *testing.T) {
+	amd64ConfigHex := strings.Repeat("c", 64)
+	arm64ConfigHex := strings.Repeat("d", 64)
+	targetID := dockerTestImageID("a")
+	childIndexID := dockerTestImageID("b")
+	amd64ManifestID := dockerTestImageID("1")
+	arm64ManifestID := dockerTestImageID("2")
+	legacyManifest := fmt.Sprintf(`[{"Config":"blobs/sha256/%s","RepoTags":["app:v1"],"Layers":[]}]`, amd64ConfigHex)
+	indexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.index.v1+json","digest":%q,"annotations":{"io.containerd.image.name":"docker.io/library/app:v1"}}]}`, targetID)
+	targetIndexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q,"platform":{"os":"linux","architecture":"amd64"}},{"mediaType":"application/vnd.oci.image.index.v1+json","digest":%q}]}`, amd64ManifestID, childIndexID)
+	childIndexJSON := fmt.Sprintf(`{"schemaVersion":2,"manifests":[{"mediaType":"application/vnd.oci.image.manifest.v1+json","digest":%q}]}`, arm64ManifestID)
+	targetBlob := dockerTestBlobPath(targetID)
+	childIndexBlob := dockerTestBlobPath(childIndexID)
+	amd64Blob := dockerTestBlobPath(amd64ManifestID)
+	arm64Blob := dockerTestBlobPath(arm64ManifestID)
+	members := strings.Join([]string{"manifest.json", "index.json", targetBlob, childIndexBlob, amd64Blob, arm64Blob, "blobs/sha256/" + amd64ConfigHex, "blobs/sha256/" + arm64ConfigHex}, "\n") + "\n"
+
+	commands := mockSSHRun(t, func(cmd types.Command) (string, error) {
+		switch {
+		case cmd.Command == "docker info >/dev/null 2>&1":
+			return "", nil
+		case cmd.Command == "docker info --format '{{.Driver}} {{json .DriverStatus}}'":
+			return `overlayfs [["driver-type","io.containerd.snapshotter.v1"]]`, nil
+		case cmd.Command == "test -f '/tmp/images.tar'":
+			return "", nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'manifest.json'":
+			return legacyManifest, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- 'blobs/sha256/%s'", amd64ConfigHex):
+			return `{"os":"linux","architecture":"amd64"}`, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- 'blobs/sha256/%s'", arm64ConfigHex):
+			return `{"os":"linux","architecture":"arm64"}`, nil
+		case cmd.Command == "tar -xOf '/tmp/images.tar' -- 'index.json'":
+			return indexJSON, nil
+		case cmd.Command == "tar -tf '/tmp/images.tar'":
+			return members, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", targetBlob):
+			return targetIndexJSON, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", childIndexBlob):
+			return childIndexJSON, nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", amd64Blob):
+			return fmt.Sprintf(`{"config":{"digest":"sha256:%s"}}`, amd64ConfigHex), nil
+		case cmd.Command == fmt.Sprintf("tar -xOf '/tmp/images.tar' -- '%s'", arm64Blob):
+			return fmt.Sprintf(`{"config":{"digest":"sha256:%s"}}`, arm64ConfigHex), nil
+		case cmd.Command == "docker image inspect 'docker.io/library/app:v1'":
+			return fmt.Sprintf(`[{"Id":%q,"Descriptor":{"digest":%q}}]`, targetID, targetID), nil
+		case cmd.Command == "docker image inspect --platform 'linux/amd64' 'docker.io/library/app:v1'":
+			return fmt.Sprintf(`[{"Id":%q,"Descriptor":{"digest":%q}}]`, amd64ManifestID, amd64ManifestID), nil
+		case cmd.Command == "docker image inspect --platform 'linux/arm64' 'docker.io/library/app:v1'":
+			return fmt.Sprintf(`[{"Id":%q,"Descriptor":{"digest":%q}}]`, arm64ManifestID, arm64ManifestID), nil
+		case strings.HasPrefix(cmd.Command, "docker load "):
+			return "Loaded image", nil
+		default:
+			return "", fmt.Errorf("unexpected command: %s", cmd.Command)
+		}
+	})
+
+	skill := NewDockerLoad().SetTarball("/tmp/images.tar")
+	skill.SetNodeConfig(dockerTestConfig())
+	result := skill.Run()
+	if result.Error != nil {
+		t.Fatalf("unexpected error: %v", result.Error)
+	}
+	if result.Changed {
+		t.Error("expected installed nested platforms to be unchanged when leaf platform comes from config")
+	}
+	if commandsContain(*commands, "docker load ") {
+		t.Errorf("docker load must not repeat when nested config-described platforms are installed: %#v", *commands)
+	}
+}
+
 func TestDockerInstallUsesPrivilegedSubstepsAndSingleModernRepository(t *testing.T) {
 	commands := []string{}
 	privilegeViolations := []string{}

@@ -465,6 +465,13 @@ type dockerSaveManifestEntry struct {
 	RepoTags []string `json:"RepoTags"`
 }
 
+// archiveImageConfig is the subset of image config metadata needed for platform matching.
+type archiveImageConfig struct {
+	OS           string `json:"os"`
+	Architecture string `json:"architecture"`
+	Variant      string `json:"variant"`
+}
+
 // archivePlatform is the subset of an OCI platform needed for identity matching.
 type archivePlatform struct {
 	OS           string `json:"os"`
@@ -521,6 +528,19 @@ func normalizeDockerReference(reference string) string {
 	return reference
 }
 
+// readArchiveConfigPlatform reads platform metadata from an image config member.
+func readArchiveConfigPlatform(cfg types.NodeConfig, tarball, member string) string {
+	output, err := readArchiveMember(cfg, tarball, member, "Read image archive config: "+member)
+	if err != nil {
+		return ""
+	}
+	var imageConfig archiveImageConfig
+	if err := json.Unmarshal([]byte(strings.TrimSpace(output)), &imageConfig); err != nil {
+		return ""
+	}
+	return archivePlatform{OS: imageConfig.OS, Architecture: imageConfig.Architecture, Variant: imageConfig.Variant}.String()
+}
+
 // parseLegacyArchiveEntries parses manifest.json entries and reads their
 // config metadata. These entries remain necessary both for old Docker archives
 // and as the config-digest fallback for classic Docker image stores.
@@ -532,16 +552,7 @@ func parseLegacyArchiveEntries(cfg types.NodeConfig, tarball string, manifest []
 			RepoTags: item.RepoTags,
 		}
 		if item.Config != "" {
-			if configOutput, err := readArchiveMember(cfg, tarball, item.Config, "Read image archive config: "+item.Config); err == nil {
-				var imageConfig struct {
-					OS           string `json:"os"`
-					Architecture string `json:"architecture"`
-					Variant      string `json:"variant"`
-				}
-				if json.Unmarshal([]byte(strings.TrimSpace(configOutput)), &imageConfig) == nil {
-					entry.Platform = archivePlatform{OS: imageConfig.OS, Architecture: imageConfig.Architecture, Variant: imageConfig.Variant}.String()
-				}
-			}
+			entry.Platform = readArchiveConfigPlatform(cfg, tarball, item.Config)
 		}
 		entries = append(entries, entry)
 	}
@@ -650,6 +661,9 @@ func archiveDescriptorManifests(cfg types.NodeConfig, tarball string, descriptor
 			manifest.ConfigID = normalizeImageID(ociManifest.Config.Digest)
 			if manifest.Platform == "" {
 				manifest.Platform = legacyPlatformByConfigID[manifest.ConfigID]
+			}
+			if manifest.Platform == "" {
+				manifest.Platform = readArchiveConfigPlatform(cfg, tarball, ociBlobPath(ociManifest.Config.Digest))
 			}
 		}
 		return []archiveImageManifest{manifest}
